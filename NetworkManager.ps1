@@ -4,7 +4,7 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
 $AppName = 'BESKAR Network Manager'
-$AppVersion = '2.5.4'
+$AppVersion = '2.5.5'
 
 $ProfilesDirectory = Join-Path $PSScriptRoot 'Profiles'
 $script:CurrentObjectName = $null
@@ -12,6 +12,7 @@ $script:CurrentProfilesPath = $null
 $AdapterProfilesPath = Join-Path $PSScriptRoot 'AdapterProfiles.json'
 $ThemePath = Join-Path $PSScriptRoot 'Theme.json'
 $SnapshotPath = Join-Path $PSScriptRoot 'OriginalNetworkState.json'
+$LegacySnapshotBackupPath = Join-Path $PSScriptRoot 'OriginalNetworkState.pre-v2.5.5.json'
 $LogDirectory = Join-Path $PSScriptRoot 'Logs'
 $StartupErrorLog = Join-Path $PSScriptRoot 'StartupError.log'
 
@@ -22,12 +23,12 @@ $StartupErrorLog = Join-Path $PSScriptRoot 'StartupError.log'
 # Показывать название подключаемого устройства из DeviceName.
 # $false = скрыто
 # $true  = показывать
-$ShowDeviceInfo = $true
+$ShowDeviceInfo = $false
 
 # Автоматически проверять PingTarget после применения профиля.
 # $false = проверка отключена
 # $true  = проверка включена
-$EnablePing = $true
+$EnablePing = $false
 
 # Количество отправляемых ping-пакетов.
 $PingCount = 2
@@ -519,6 +520,7 @@ function Get-AdapterDriverMetadata {
 
     [pscustomobject]@{
         Name = [string]$adapter.Name
+        InterfaceGuid = [string]$adapter.InterfaceGuid
         InterfaceDescription = [string]$adapter.InterfaceDescription
         DriverVersion = Get-RegistryTextValue -Keyword 'DriverVersion'
         ProviderName = Get-RegistryTextValue -Keyword 'ProviderName'
@@ -980,12 +982,145 @@ function Get-AdapterState {
     }
 }
 
-function Save-OriginalState {
-    if (Test-Path -LiteralPath $SnapshotPath) {
-        return
+function Get-OriginalStateDatabase {
+    if (-not (Test-Path -LiteralPath $SnapshotPath)) {
+        return @()
     }
 
     try {
+        $raw = Get-Content `
+            -LiteralPath $SnapshotPath `
+            -Raw `
+            -Encoding UTF8
+
+        if ([string]::IsNullOrWhiteSpace($raw)) {
+            return @()
+        }
+
+        $document = ConvertFrom-Json -InputObject $raw
+
+        if (
+            $null -ne $document -and
+            $document.PSObject.Properties.Name -contains 'Snapshots'
+        ) {
+            return @($document.Snapshots)
+        }
+
+        # Формат до v2.5.5 содержал один снимок без InterfaceGuid.
+        # Не привязываем его к адаптеру только по имени: это небезопасно.
+        if (
+            $null -ne $document -and
+            $document.PSObject.Properties.Name -contains 'AdapterName'
+        ) {
+            if (-not (Test-Path -LiteralPath $LegacySnapshotBackupPath)) {
+                Copy-Item `
+                    -LiteralPath $SnapshotPath `
+                    -Destination $LegacySnapshotBackupPath `
+                    -Force `
+                    -ErrorAction Stop
+            }
+
+            Write-OperationLog `
+                -Action 'LoadOriginalState' `
+                -Result 'Warning' `
+                -Details 'Обнаружен старый снимок без InterfaceGuid; он сохранён как резервная копия и не используется для автоматического восстановления.'
+            return @()
+        }
+
+        return @()
+    }
+    catch {
+        Write-OperationLog `
+            -Action 'LoadOriginalState' `
+            -Result 'Warning' `
+            -Details $_.Exception.Message
+        throw "Не удалось безопасно прочитать OriginalNetworkState.json: $($_.Exception.Message)"
+    }
+}
+
+function Save-OriginalStateDatabase {
+    param(
+        [Parameter(Mandatory = $true)]
+        [AllowEmptyCollection()]
+        [array]$Snapshots
+    )
+
+    $document = [ordered]@{
+        SchemaVersion = 2
+        Snapshots = @($Snapshots)
+    }
+
+    $temporaryPath = "$SnapshotPath.tmp"
+
+    try {
+        $document |
+            ConvertTo-Json -Depth 10 |
+            Set-Content `
+                -LiteralPath $temporaryPath `
+                -Encoding UTF8
+
+        Move-Item `
+            -LiteralPath $temporaryPath `
+            -Destination $SnapshotPath `
+            -Force `
+            -ErrorAction Stop
+    }
+    finally {
+        if (Test-Path -LiteralPath $temporaryPath) {
+            Remove-Item -LiteralPath $temporaryPath -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
+function Get-OriginalStateSnapshot {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$InterfaceGuid
+    )
+
+    $database = @(Get-OriginalStateDatabase)
+
+    return $database |
+        Where-Object {
+            $_.PSObject.Properties.Name -contains 'InterfaceGuid' -and
+            [string]$_.InterfaceGuid -eq $InterfaceGuid
+        } |
+        Select-Object -First 1
+}
+
+function Save-OriginalState {
+    try {
+        $metadata = Get-AdapterDriverMetadata -Name $script:AdapterName
+        $database = @(Get-OriginalStateDatabase)
+        $existing = $database |
+            Where-Object {
+                $_.PSObject.Properties.Name -contains 'InterfaceGuid' -and
+                [string]$_.InterfaceGuid -eq [string]$script:AdapterGuid
+            } |
+            Select-Object -First 1
+
+        if ($null -ne $existing) {
+            # Исходные сетевые параметры сохраняются только один раз, но имя
+            # адаптера может измениться в Windows. Обновляем только служебные
+            # сведения, не перезаписывая исходное состояние сети.
+            if ($existing.PSObject.Properties.Name -contains 'AdapterName') {
+                $existing.AdapterName = $script:AdapterName
+            }
+            else {
+                $existing | Add-Member -NotePropertyName AdapterName -NotePropertyValue $script:AdapterName
+            }
+
+            if ($existing.PSObject.Properties.Name -contains 'LastSeen') {
+                $existing.LastSeen = (Get-Date).ToString('s')
+            }
+            else {
+                $existing | Add-Member -NotePropertyName LastSeen -NotePropertyValue (Get-Date).ToString('s')
+            }
+
+            Save-OriginalStateDatabase -Snapshots @($database)
+            return
+        }
+
         $state = Get-AdapterState
 
         $dnsServers = @(
@@ -997,8 +1132,14 @@ function Save-OriginalState {
             ).ServerAddresses
         )
 
-        $snapshot = [ordered]@{
+        $snapshot = [pscustomobject][ordered]@{
+            InterfaceGuid = [string]$script:AdapterGuid
             AdapterName = $script:AdapterName
+            InterfaceDescription = [string]$metadata.InterfaceDescription
+            ProviderName = [string]$metadata.ProviderName
+            DriverVersion = [string]$metadata.DriverVersion
+            MatchingDeviceId = [string]$metadata.MatchingDeviceId
+            MacAddress = [string]$metadata.MacAddress
             VlanKeyword = if ($null -ne $script:VlanProperty) {
                 [string]$script:VlanProperty.RegistryKeyword
             }
@@ -1016,15 +1157,14 @@ function Save-OriginalState {
             }
             Dhcp = $state.Dhcp
             Addresses = @($state.Addresses)
+            Gateways = @($state.Gateways)
             DnsServers = $dnsServers
             SavedAt = (Get-Date).ToString('s')
+            LastSeen = (Get-Date).ToString('s')
         }
 
-        $snapshot |
-            ConvertTo-Json -Depth 8 |
-            Set-Content `
-                -LiteralPath $SnapshotPath `
-                -Encoding UTF8
+        $database += $snapshot
+        Save-OriginalStateDatabase -Snapshots @($database)
     }
     catch {
         Write-OperationLog `
@@ -1549,6 +1689,195 @@ function Add-ProfileRoute {
 
 
 
+function Test-ProfilePreflight {
+    param(
+        [Parameter(Mandatory = $true)]
+        $Profile
+    )
+
+    if ($null -eq $Profile) {
+        throw 'Профиль не задан.'
+    }
+
+    if (
+        -not ($Profile.PSObject.Properties.Name -contains 'Name') -or
+        [string]::IsNullOrWhiteSpace([string]$Profile.Name)
+    ) {
+        throw 'В профиле отсутствует обязательное поле Name.'
+    }
+
+    $profileName = [string]$Profile.Name
+    $mode = Get-ProfileMode -Profile $Profile
+    $normalizedMode = $mode.ToLowerInvariant()
+
+    if ($normalizedMode -notin @('network', 'multiaddress', 'routes', 'mixed')) {
+        throw "Неизвестный Mode '$mode' в профиле '$profileName'."
+    }
+
+    if ($normalizedMode -in @('network', 'multiaddress', 'mixed')) {
+        # Get-ProfileVlan одновременно проверяет диапазон 1..4094.
+        $null = Get-ProfileVlan -Profile $Profile
+    }
+
+    if ($normalizedMode -eq 'network') {
+        if (-not ($Profile.PSObject.Properties.Name -contains 'IP')) {
+            throw "В профиле '$profileName' отсутствует поле IP."
+        }
+        if (-not (Test-IPv4AddressText -Value ([string]$Profile.IP))) {
+            throw "Некорректный IP в профиле '$profileName': $($Profile.IP)"
+        }
+
+        if (-not ($Profile.PSObject.Properties.Name -contains 'Mask')) {
+            throw "В профиле '$profileName' отсутствует поле Mask."
+        }
+        if (-not (Test-SubnetMaskText -Value ([string]$Profile.Mask))) {
+            throw "Некорректная маска в профиле '$profileName': $($Profile.Mask)"
+        }
+
+        if (
+            $Profile.PSObject.Properties.Name -contains 'Gateway' -and
+            -not [string]::IsNullOrWhiteSpace([string]$Profile.Gateway) -and
+            -not (Test-IPv4AddressText -Value ([string]$Profile.Gateway))
+        ) {
+            throw "Некорректный Gateway в профиле '$profileName': $($Profile.Gateway)"
+        }
+    }
+
+    if ($normalizedMode -in @('multiaddress', 'mixed')) {
+        if (-not ($Profile.PSObject.Properties.Name -contains 'Addresses')) {
+            throw "В профиле '$profileName' отсутствует массив Addresses."
+        }
+
+        $addresses = @($Profile.Addresses)
+        if ($addresses.Count -eq 0) {
+            throw "В профиле '$profileName' массив Addresses пуст."
+        }
+
+        for ($index = 0; $index -lt $addresses.Count; $index++) {
+            $address = $addresses[$index]
+            $number = $index + 1
+
+            if ($null -eq $address) {
+                throw "В профиле '$profileName' Addresses[$number] пуст."
+            }
+            if (-not ($address.PSObject.Properties.Name -contains 'IP')) {
+                throw "В профиле '$profileName' Addresses[$number] не содержит IP."
+            }
+            if (-not (Test-IPv4AddressText -Value ([string]$address.IP))) {
+                throw "Некорректный IP в Addresses[$number] профиля '$profileName': $($address.IP)"
+            }
+            if (-not ($address.PSObject.Properties.Name -contains 'Mask')) {
+                throw "В профиле '$profileName' Addresses[$number] не содержит Mask."
+            }
+            if (-not (Test-SubnetMaskText -Value ([string]$address.Mask))) {
+                throw "Некорректная Mask в Addresses[$number] профиля '$profileName': $($address.Mask)"
+            }
+        }
+    }
+
+    if ($normalizedMode -in @('routes', 'mixed')) {
+        if (-not ($Profile.PSObject.Properties.Name -contains 'Routes')) {
+            throw "В профиле '$profileName' отсутствует массив Routes."
+        }
+
+        $routes = @($Profile.Routes)
+        if ($routes.Count -eq 0) {
+            throw "В профиле '$profileName' массив Routes пуст."
+        }
+
+        for ($index = 0; $index -lt $routes.Count; $index++) {
+            $route = $routes[$index]
+            $number = $index + 1
+
+            if ($null -eq $route) {
+                throw "В профиле '$profileName' Routes[$number] пуст."
+            }
+
+            foreach ($field in @('Destination', 'Mask', 'Gateway')) {
+                if (-not ($route.PSObject.Properties.Name -contains $field)) {
+                    throw "В профиле '$profileName' Routes[$number] не содержит $field."
+                }
+            }
+
+            if (-not (Test-IPv4AddressText -Value ([string]$route.Destination))) {
+                throw "Некорректный Destination в Routes[$number] профиля '$profileName': $($route.Destination)"
+            }
+            if (-not (Test-SubnetMaskText -Value ([string]$route.Mask))) {
+                throw "Некорректная Mask в Routes[$number] профиля '$profileName': $($route.Mask)"
+            }
+            if (-not (Test-IPv4AddressText -Value ([string]$route.Gateway))) {
+                throw "Некорректный Gateway в Routes[$number] профиля '$profileName': $($route.Gateway)"
+            }
+        }
+
+        if (
+            $Profile.PSObject.Properties.Name -contains 'Persistent' -and
+            $null -ne $Profile.Persistent -and
+            -not ($Profile.Persistent -is [bool])
+        ) {
+            throw "Поле Persistent в профиле '$profileName' должно быть true или false."
+        }
+    }
+
+    return $mode
+}
+
+function Test-RequestedVlanPreflight {
+    param(
+        $Value
+    )
+
+    if ($null -ne $Value) {
+        if (
+            $null -eq $script:AdapterCapability -or
+            -not [bool]$script:AdapterCapability.SupportsVlan -or
+            [string]::IsNullOrWhiteSpace([string]$script:AdapterCapability.VlanKeyword)
+        ) {
+            throw "Драйвер адаптера '$script:AdapterName' не предоставляет подтверждённый параметр для прямой настройки VLAN ID. Сетевые настройки не изменены."
+        }
+        return
+    }
+
+    # Для профиля без VLAN заранее проверяем, что текущее непустое VLAN-свойство
+    # имеет подтверждённый способ сброса. Никаких изменений здесь не выполняется.
+    $property = Get-CurrentAdapterVlanProperty
+
+    if ($null -eq $property) {
+        $directCandidates = @(Get-VlanCandidateProperties -Name $script:AdapterName)
+        if ($directCandidates.Count -gt 0) {
+            $property = $directCandidates[0].Property
+        }
+    }
+
+    if ($null -eq $property -or $null -eq $property.RegistryValue) {
+        return
+    }
+
+    $currentValues = @($property.RegistryValue)
+    if (
+        $currentValues.Count -eq 0 -or
+        [string]::IsNullOrWhiteSpace([string]$currentValues[0])
+    ) {
+        return
+    }
+
+    $method = 'Unknown'
+    if (
+        $null -ne $script:AdapterCapability -and
+        [string]$script:AdapterCapability.VlanKeyword -eq [string]$property.RegistryKeyword
+    ) {
+        $method = [string]$script:AdapterCapability.DisableMethod
+    }
+    else {
+        $strategy = Resolve-VlanDisableStrategy -Property $property
+        $method = [string]$strategy.Method
+    }
+
+    if ($method -eq 'Unknown') {
+        throw "Для VLAN-свойства '$($property.RegistryKeyword)' адаптера '$script:AdapterName' не подтверждён безопасный способ отключения. Сетевые настройки не изменены."
+    }
+}
+
 function Apply-NetworkProfile {
     param(
         [Parameter(Mandatory = $true)]
@@ -1745,30 +2074,51 @@ function Apply-Profile {
 
     Show-Header
 
-    $mode = Get-ProfileMode -Profile $Profile
-
-    Write-Color -Text 'Применение сетевого профиля' -Color $ThemeAccent
-    Write-Host ''
-
-    Write-Color -Text '  Профиль : ' -Color $ThemeMuted -NoNewline
-    Write-Color -Text ([string]$Profile.Name) -Color $ThemeText
-
-    Write-Color -Text '  Режим   : ' -Color $ThemeMuted -NoNewline
-    Write-Color -Text $mode -Color $ThemeText
-
-    if (
-        $ShowDeviceInfo -and
-        $Profile.PSObject.Properties.Name -contains 'DeviceName' -and
-        -not [string]::IsNullOrWhiteSpace([string]$Profile.DeviceName)
+    $profileName = if (
+        $null -ne $Profile -and
+        $Profile.PSObject.Properties.Name -contains 'Name' -and
+        -not [string]::IsNullOrWhiteSpace([string]$Profile.Name)
     ) {
-        Write-Color -Text '  Устройство: ' -Color $ThemeMuted -NoNewline
-        Write-Color -Text ([string]$Profile.DeviceName) -Color $ThemeWarning
+        [string]$Profile.Name
+    }
+    else {
+        '<без имени>'
     }
 
-    Write-Line
-
     try {
+        # Сначала полностью проверяем структуру и значения профиля.
+        # До завершения preflight сетевые настройки не изменяются.
+        $mode = Test-ProfilePreflight -Profile $Profile
+
+        # Затем повторно подтверждаем выбранный физический адаптер и его
+        # актуальные возможности непосредственно перед применением.
         Update-SelectedAdapterCapability
+
+        if ($mode.ToLowerInvariant() -in @('network', 'multiaddress', 'mixed')) {
+            $requestedVlan = Get-ProfileVlan -Profile $Profile
+            Test-RequestedVlanPreflight -Value $requestedVlan
+        }
+
+        Write-Color -Text 'Применение сетевого профиля' -Color $ThemeAccent
+        Write-Host ''
+
+        Write-Color -Text '  Профиль : ' -Color $ThemeMuted -NoNewline
+        Write-Color -Text $profileName -Color $ThemeText
+
+        Write-Color -Text '  Режим   : ' -Color $ThemeMuted -NoNewline
+        Write-Color -Text $mode -Color $ThemeText
+
+        if (
+            $ShowDeviceInfo -and
+            $Profile.PSObject.Properties.Name -contains 'DeviceName' -and
+            -not [string]::IsNullOrWhiteSpace([string]$Profile.DeviceName)
+        ) {
+            Write-Color -Text '  Устройство: ' -Color $ThemeMuted -NoNewline
+            Write-Color -Text ([string]$Profile.DeviceName) -Color $ThemeWarning
+        }
+
+        Write-Line
+
         switch ($mode.ToLowerInvariant()) {
             'network' {
                 Apply-NetworkProfile -Profile $Profile
@@ -1786,10 +2136,6 @@ function Apply-Profile {
                 Apply-MultiAddressProfile -Profile $Profile
                 Apply-RoutesProfile -Profile $Profile
             }
-
-            default {
-                throw "Неизвестный Mode '$mode' в профиле '$($Profile.Name)'."
-            }
         }
 
         Test-ProfileConnection -Profile $Profile
@@ -1800,7 +2146,7 @@ function Apply-Profile {
         Write-OperationLog `
             -Action 'ApplyProfile' `
             -Result 'Success' `
-            -Details "Profile=$($Profile.Name); Mode=$mode"
+            -Details "Profile=$profileName; Mode=$mode"
     }
     catch {
         Write-Line
@@ -1810,7 +2156,7 @@ function Apply-Profile {
         Write-OperationLog `
             -Action 'ApplyProfile' `
             -Result 'Error' `
-            -Details "Profile=$($Profile.Name); $($_.Exception.Message)"
+            -Details "Profile=$profileName; $($_.Exception.Message)"
     }
 
     Pause-Menu
@@ -1986,36 +2332,115 @@ function Restore-OriginalState {
 
     try {
         Update-SelectedAdapterCapability
-        $snapshot = Get-Content `
-            -LiteralPath $SnapshotPath `
-            -Raw `
-            -Encoding UTF8 |
-            ConvertFrom-Json
 
-        if ([string]$snapshot.AdapterName -ne $script:AdapterName) {
-            throw "Снимок относится к адаптеру '$($snapshot.AdapterName)'."
+        $snapshot = Get-OriginalStateSnapshot -InterfaceGuid ([string]$script:AdapterGuid)
+        if ($null -eq $snapshot) {
+            throw "Для выбранного адаптера '$script:AdapterName' не найден снимок с InterfaceGuid '$script:AdapterGuid'."
+        }
+
+        # Проверяем снимок до первого изменения сети.
+        if (-not ($snapshot.PSObject.Properties.Name -contains 'Dhcp')) {
+            throw 'Снимок не содержит поле Dhcp.'
+        }
+
+        $dhcpState = [string]$snapshot.Dhcp
+        if ($dhcpState -notin @('Enabled', 'Disabled')) {
+            throw "Снимок содержит неподдерживаемое состояние DHCP '$dhcpState'."
+        }
+
+        $addresses = if ($snapshot.PSObject.Properties.Name -contains 'Addresses') {
+            @($snapshot.Addresses)
+        }
+        else {
+            @()
+        }
+
+        if ($dhcpState -eq 'Disabled' -and $addresses.Count -eq 0) {
+            throw 'В снимке DHCP отключён, но статические IPv4-адреса отсутствуют.'
+        }
+
+        foreach ($address in $addresses) {
+            if (
+                $null -eq $address -or
+                -not ($address.PSObject.Properties.Name -contains 'IPAddress') -or
+                -not (Test-IPv4AddressText -Value ([string]$address.IPAddress)) -or
+                -not ($address.PSObject.Properties.Name -contains 'PrefixLength')
+            ) {
+                throw 'Снимок содержит некорректную запись IPv4.'
+            }
+
+            $prefix = 0
+            if (
+                -not [int]::TryParse([string]$address.PrefixLength, [ref]$prefix) -or
+                $prefix -lt 0 -or $prefix -gt 32
+            ) {
+                throw "Снимок содержит некорректный PrefixLength '$($address.PrefixLength)'."
+            }
+        }
+
+        $gateways = if ($snapshot.PSObject.Properties.Name -contains 'Gateways') {
+            @($snapshot.Gateways)
+        }
+        else {
+            @()
+        }
+
+        foreach ($gateway in $gateways) {
+            if (-not (Test-IPv4AddressText -Value ([string]$gateway))) {
+                throw "Снимок содержит некорректный шлюз '$gateway'."
+            }
+        }
+
+        $dnsServers = if ($snapshot.PSObject.Properties.Name -contains 'DnsServers') {
+            @($snapshot.DnsServers)
+        }
+        else {
+            @()
+        }
+
+        $vlanKeyword = if ($snapshot.PSObject.Properties.Name -contains 'VlanKeyword') {
+            [string]$snapshot.VlanKeyword
+        }
+        else {
+            ''
+        }
+        $vlanValues = if ($snapshot.PSObject.Properties.Name -contains 'VlanValue') {
+            @($snapshot.VlanValue)
+        }
+        else {
+            @()
+        }
+
+        if ($vlanValues.Count -gt 0 -and -not [string]::IsNullOrWhiteSpace([string]$vlanValues[0])) {
+            if ([string]::IsNullOrWhiteSpace($vlanKeyword)) {
+                throw 'В снимке есть значение VLAN, но отсутствует VlanKeyword.'
+            }
+
+            $storedVlanProperty = Get-NetAdapterAdvancedProperty `
+                -Name $script:AdapterName `
+                -RegistryKeyword $vlanKeyword `
+                -AllProperties `
+                -ErrorAction SilentlyContinue |
+                Select-Object -First 1
+
+            if ($null -eq $storedVlanProperty) {
+                throw "Текущий драйвер не предоставляет сохранённое VLAN-свойство '$vlanKeyword'. Восстановление остановлено до изменения сети."
+            }
         }
 
         Remove-CurrentVlan
         Remove-StaticIPv4
 
-        if (
-            $null -ne $snapshot.VlanKeyword -and
-            $null -ne $snapshot.VlanValue
-        ) {
-            $vlanValues = @($snapshot.VlanValue)
-
-            if ($vlanValues.Count -gt 0) {
-                Set-NetAdapterAdvancedProperty `
-                    -Name $script:AdapterName `
-                    -RegistryKeyword ([string]$snapshot.VlanKeyword) `
-                    -RegistryValue ([string]$vlanValues[0]) `
-                    -NoRestart `
-                    -ErrorAction Stop
-            }
+        if ($vlanValues.Count -gt 0 -and -not [string]::IsNullOrWhiteSpace([string]$vlanValues[0])) {
+            Set-NetAdapterAdvancedProperty `
+                -Name $script:AdapterName `
+                -RegistryKeyword $vlanKeyword `
+                -RegistryValue ([string]$vlanValues[0]) `
+                -NoRestart `
+                -ErrorAction Stop
         }
 
-        if ([string]$snapshot.Dhcp -eq 'Enabled') {
+        if ($dhcpState -eq 'Enabled') {
             Set-NetIPInterface `
                 -InterfaceAlias $script:AdapterName `
                 -AddressFamily IPv4 `
@@ -2023,27 +2448,28 @@ function Restore-OriginalState {
                 -ErrorAction Stop
         }
         else {
-            $addresses = @($snapshot.Addresses)
+            $primaryGateway = if ($gateways.Count -gt 0) {
+                [string]$gateways[0]
+            }
+            else {
+                ''
+            }
 
-            if ($addresses.Count -gt 0) {
+            Invoke-NetshAddress `
+                -IP ([string]$addresses[0].IPAddress) `
+                -Mask (Convert-PrefixToMask -PrefixLength ([int]$addresses[0].PrefixLength)) `
+                -Gateway $primaryGateway `
+                -Operation set `
+                -Store persistent
+
+            for ($index = 1; $index -lt $addresses.Count; $index++) {
                 Invoke-NetshAddress `
-                    -IP ([string]$addresses[0].IPAddress) `
-                    -Mask (Convert-PrefixToMask -PrefixLength ([int]$addresses[0].PrefixLength)) `
-                    -Gateway '' `
-                    -Operation set `
+                    -IP ([string]$addresses[$index].IPAddress) `
+                    -Mask (Convert-PrefixToMask -PrefixLength ([int]$addresses[$index].PrefixLength)) `
+                    -Operation add `
                     -Store persistent
-
-                for ($index = 1; $index -lt $addresses.Count; $index++) {
-                    Invoke-NetshAddress `
-                        -IP ([string]$addresses[$index].IPAddress) `
-                        -Mask (Convert-PrefixToMask -PrefixLength ([int]$addresses[$index].PrefixLength)) `
-                        -Operation add `
-                        -Store persistent
-                }
             }
         }
-
-        $dnsServers = @($snapshot.DnsServers)
 
         if ($dnsServers.Count -gt 0) {
             Set-DnsClientServerAddress `
@@ -2070,13 +2496,12 @@ function Restore-OriginalState {
 
         Write-OperationLog `
             -Action 'RestoreOriginalState' `
-            -Result 'Success'
+            -Result 'Success' `
+            -Details "InterfaceGuid=$script:AdapterGuid; Adapter=$script:AdapterName"
     }
     catch {
         Write-Line
-        Write-Color `
-            -Text 'Не удалось полностью восстановить исходное состояние.' `
-            -Color $ThemeError
+        Write-Color -Text 'Ошибка восстановления исходного состояния.' -Color $ThemeError
         Write-Color -Text $_.Exception.Message -Color $ThemeError
 
         Write-OperationLog `
@@ -2094,49 +2519,79 @@ function Get-ProfileSummary {
         $Profile
     )
 
-    $mode = Get-ProfileMode -Profile $Profile
-    $vlan = Get-ProfileVlan -Profile $Profile
-    $vlanText = if ($null -eq $vlan) {
-        'без VLAN'
-    }
-    else {
-        "VLAN $vlan"
-    }
+    try {
+        $mode = Get-ProfileMode -Profile $Profile
+        $vlan = if ($mode.ToLowerInvariant() -in @('network', 'multiaddress', 'mixed')) {
+            Get-ProfileVlan -Profile $Profile
+        }
+        else {
+            $null
+        }
+        $vlanText = if ($null -eq $vlan) {
+            'без VLAN'
+        }
+        else {
+            "VLAN $vlan"
+        }
 
-    switch ($mode.ToLowerInvariant()) {
-        'network' {
-            $ip = if ($Profile.PSObject.Properties.Name -contains 'IP') {
-                [string]$Profile.IP
+        switch ($mode.ToLowerInvariant()) {
+            'network' {
+                $ip = if ($Profile.PSObject.Properties.Name -contains 'IP') {
+                    [string]$Profile.IP
+                }
+                else {
+                    'IP не задан'
+                }
+
+                return ('[{0}; {1}]' -f $vlanText, $ip)
             }
-            else {
-                'IP не задан'
+
+            'multiaddress' {
+                $addressCount = if ($Profile.PSObject.Properties.Name -contains 'Addresses') {
+                    @($Profile.Addresses).Count
+                }
+                else {
+                    0
+                }
+                return ('[{0}; {1} IP]' -f $vlanText, $addressCount)
             }
 
-            return ('[{0}; {1}]' -f $vlanText, $ip)
-        }
+            'routes' {
+                $routeCount = if ($Profile.PSObject.Properties.Name -contains 'Routes') {
+                    @($Profile.Routes).Count
+                }
+                else {
+                    0
+                }
+                return ('[Маршруты: {0}]' -f $routeCount)
+            }
 
-        'multiaddress' {
-            $addressCount = @($Profile.Addresses).Count
-            return ('[{0}; {1} IP]' -f $vlanText, $addressCount)
-        }
+            'mixed' {
+                $addressCount = if ($Profile.PSObject.Properties.Name -contains 'Addresses') {
+                    @($Profile.Addresses).Count
+                }
+                else {
+                    0
+                }
+                $routeCount = if ($Profile.PSObject.Properties.Name -contains 'Routes') {
+                    @($Profile.Routes).Count
+                }
+                else {
+                    0
+                }
+                return ('[{0}; {1} IP; {2} маршрута(ов)]' -f `
+                    $vlanText,
+                    $addressCount,
+                    $routeCount)
+            }
 
-        'routes' {
-            $routeCount = @($Profile.Routes).Count
-            return ('[Маршруты: {0}]' -f $routeCount)
+            default {
+                return ('[{0}]' -f $mode)
+            }
         }
-
-        'mixed' {
-            $addressCount = @($Profile.Addresses).Count
-            $routeCount = @($Profile.Routes).Count
-            return ('[{0}; {1} IP; {2} маршрута(ов)]' -f `
-                $vlanText,
-                $addressCount,
-                $routeCount)
-        }
-
-        default {
-            return ('[{0}]' -f $mode)
-        }
+    }
+    catch {
+        return ('[ошибка профиля: {0}]' -f $_.Exception.Message)
     }
 }
 
@@ -2170,7 +2625,10 @@ function Show-MainMenu {
         $maxNameLength = (
             $Profiles |
             ForEach-Object {
-                if ($null -eq $_.Name) {
+                if (
+                    -not ($_.PSObject.Properties.Name -contains 'Name') -or
+                    $null -eq $_.Name
+                ) {
                     0
                 }
                 else {
@@ -2204,7 +2662,15 @@ function Show-MainMenu {
         Write-Host ''
 
         foreach ($profile in $group.Group) {
-            $profileName = [string]$profile.Name
+            $profileName = if (
+                $profile.PSObject.Properties.Name -contains 'Name' -and
+                -not [string]::IsNullOrWhiteSpace([string]$profile.Name)
+            ) {
+                [string]$profile.Name
+            }
+            else {
+                '<без имени>'
+            }
             $alignedName = $profileName.PadRight($maxNameLength)
             $summary = Get-ProfileSummary -Profile $profile
 
@@ -2623,6 +3089,31 @@ function Test-IPv4AddressText {
     return $address.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetwork
 }
 
+function Test-PingTargetText {
+    param(
+        [Parameter(Mandatory = $false)]
+        [AllowEmptyString()]
+        [string]$Value
+    )
+
+    if ([string]::IsNullOrWhiteSpace($Value)) {
+        return $false
+    }
+
+    if (Test-IPv4AddressText -Value $Value) {
+        return $true
+    }
+
+    # Допускаем короткое имя (plc-01) и полное DNS-имя. Каждая часть имени
+    # может содержать только буквы, цифры и дефисы, но не начинаться и не
+    # заканчиваться дефисом. Это отсекает, например, "host..local".
+    if ($Value.Length -gt 253 -or $Value -notmatch '^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$') {
+        return $false
+    }
+
+    return $true
+}
+
 function Test-SubnetMaskText {
     param(
         [Parameter(Mandatory = $false)]
@@ -2871,14 +3362,25 @@ function Start-PingWizard {
     Write-Host ''
     Write-Color -Text 'Введите IPv4 или имя узла.' -Color $ThemeMuted
     Write-Color -Text 'Пример: 192.168.218.2 или plc-01' -Color $ThemeMuted
+    Write-Color -Text 'Enter — отмена и возврат в главное меню.' -Color $ThemeMuted
     Write-Host ''
 
-    $target = (Read-Host 'Узел').Trim()
+    while ($true) {
+        $target = (Read-Host 'Узел').Trim()
 
-    if ([string]::IsNullOrWhiteSpace($target)) {
-        Write-Color -Text 'Проверка отменена.' -Color $ThemeWarning
-        Start-Sleep -Milliseconds 700
-        return
+        if ([string]::IsNullOrWhiteSpace($target)) {
+            Write-Color -Text 'Проверка отменена.' -Color $ThemeWarning
+            Start-Sleep -Milliseconds 700
+            return
+        }
+
+        if (Test-PingTargetText -Value $target) {
+            break
+        }
+
+        Write-Color `
+            -Text 'Некорректный узел. Укажите IPv4 или имя без пробелов, двойных точек и специальных символов.' `
+            -Color $ThemeError
     }
 
     Invoke-BeskarPing -Target $target

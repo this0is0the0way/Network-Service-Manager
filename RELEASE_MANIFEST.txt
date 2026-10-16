@@ -1,4 +1,4 @@
-Network Service Manager v2.5.4
+Network Service Manager v2.5.5
 GITHUB RELEASE / CLEAN DISTRIBUTION
 
 Публичное название проекта:
@@ -12,7 +12,7 @@ PowerShell-скрипта, но документация, архивы и GitHub
 название Network Service Manager.
 
 В сборке:
-- NetworkManager.ps1 — актуальный код v2.5.4
+- NetworkManager.ps1 — актуальный код v2.5.5
 - Start.bat — резервный способ запуска
 - README_RU.md — документация на русском языке
 - README_ENG.md — documentation in English
@@ -25,6 +25,7 @@ PowerShell-скрипта, но документация, архивы и GitHub
 - Profiles\
 - AdapterProfiles.json
 - OriginalNetworkState.json
+- OriginalNetworkState.pre-v2.5.5.json
 - Theme.json
 - Logs\
 - StartupError.log
@@ -33,8 +34,14 @@ PowerShell-скрипта, но документация, архивы и GitHub
 - .git\, .gitignore — служебные файлы Git
 - tests\ — автономные проверки для разработки
 - dist\, *.zip — ранее собранные архивы
-- RELEASE_NOTES_v2.5.4.md — описание текущей публикации в репозитории
+- RELEASE_NOTES_v2.5.5.md — описание текущей публикации в репозитории
 
 Для дальнейшей разработки считать эту сборку исходной базой.
 Предыдущие сборки BESKAR не использовать как источник кода.
+
+Изменения v2.5.5:
+- исходное состояние хранится отдельно по InterfaceGuid для каждого адаптера;
+- добавлен preflight всех режимов профиля до изменения сети;
+- DeviceName и автоматический PingTarget по умолчанию выключены при запуске;
+- документация синхронизирована с новой логикой.
 

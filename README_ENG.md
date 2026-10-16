@@ -1,4 +1,4 @@
-# Network Service Manager v2.5.4
+# Network Service Manager v2.5.5
 
 ## Project and interface names
 
@@ -130,9 +130,11 @@ applied:
 pingtarget
 ```
 
-`PingTarget` belongs to an individual network profile. The command is listed in
-`help`, but not in the main menu's quick command line because it is not used
-continuously.
+`PingTarget` belongs to an individual network profile. Automatic PingTarget
+checking is **disabled by default on every program start** (`$EnablePing =
+$false`). Use `pingtarget` to enable it when needed; the setting lasts only for
+the current run. The command is listed in `help`, but not in the main menu's
+quick command line because it is not used continuously.
 
 ### Automatic PingTarget check
 
@@ -177,8 +179,10 @@ devicename
 ```
 
 The command changes display only. `DeviceName` itself is edited through `edit`.
-Like `pingtarget`, it is available through `help` but is not shown in the main
-menu quick command line.
+DeviceName display is **disabled by default on every program start**
+(`$ShowDeviceInfo = $false`). Use `devicename` to enable it when needed; the
+setting lasts only for the current run. Like `pingtarget`, the command is
+available through `help` but is not shown in the main menu quick command line.
 
 ### `edit`
 
@@ -356,8 +360,16 @@ profile routes are not automatically removed when you switch profiles.
   "Category": "Special profiles",
   "Mode": "Mixed",
   "VLAN": null,
-  "Addresses": [],
-  "Routes": [],
+  "Addresses": [
+    {"IP": "192.168.26.115", "Mask": "255.255.255.0"}
+  ],
+  "Routes": [
+    {
+      "Destination": "192.168.27.0",
+      "Mask": "255.255.255.0",
+      "Gateway": "192.168.26.1"
+    }
+  ],
   "Persistent": false
 }
 ```
@@ -366,6 +378,23 @@ Mixed applies the MultiAddress part first and then the Routes part.
 
 The interactive `edit` command currently supports only `Mode=Network`.
 Edit `MultiAddress`, `Routes`, and `Mixed` profiles directly in their JSON file.
+
+---
+
+## Profile preflight validation
+
+Before the first network change, BESKAR validates the entire selected profile.
+Preflight runs for all modes: `Network`, `MultiAddress`, `Routes`, and `Mixed`.
+
+It checks required fields, IPv4 addresses, subnet masks, gateways, the VLAN
+range, `Addresses`/`Routes` arrays, and the `Persistent` type. The selected
+physical adapter is then refreshed and VLAN set/remove capability is checked
+without changing the network.
+
+If a profile is malformed or contains invalid values, application stops **before
+VLAN, IPv4, or routes are changed**. A malformed profile also no longer needs to
+crash the main menu: it is shown with an error summary and the detailed reason is
+reported when application is attempted.
 
 ---
 
@@ -439,14 +468,26 @@ restore DHCP and DNS, restart the adapter, and request a DHCP lease. The request
 has a configured timeout, but the lease can continue to be obtained in the
 background.
 
-At the first selection of an adapter, the program creates
-`OriginalNetworkState.json` if it does not already exist. Service number `97`
-uses this snapshot to restore the selected adapter's saved VLAN, IPv4, DHCP, and
-DNS state.
+`OriginalNetworkState.json` is a machine-specific database of original states
+for physical adapters. A separate snapshot is created for each `InterfaceGuid`;
+the adapter name is stored as current display information, not as the primary
+identity. If Windows renames the same adapter, BESKAR can update the stored name
+without overwriting its original network state. A different physical adapter
+with the same Windows name receives a different snapshot.
 
-The snapshot is machine-specific and is not part of the clean distribution. It
-does not save default gateways or user-created routes. The application does not
-automatically roll back partly completed operations after an error.
+Each snapshot stores adapter/driver identity data, VLAN state, DHCP, IPv4
+addresses, DNS servers, and default gateways. Service number `97` restores only
+the snapshot whose `InterfaceGuid` matches the currently selected adapter. The
+snapshot is validated before network changes begin. For a static configuration,
+the first saved default gateway is restored. User-created non-default routes are
+not stored yet.
+
+The legacy single-snapshot format from versions before v2.5.5 is not attached to
+a current adapter by name alone. It is treated as unsafe for automatic restore.
+Before migration, it is copied to `OriginalNetworkState.pre-v2.5.5.json`, and a
+new `InterfaceGuid`-based snapshot is then created for the selected adapter.
+The application still does not automatically roll back an operation that fails
+after changes have already started.
 
 ---
 
@@ -486,7 +527,7 @@ Set it to `$false` to disable the animation.
 
 - `Profiles\` — object JSON files and their backups;
 - `AdapterProfiles.json` — adapter capability cache;
-- `OriginalNetworkState.json` — original state snapshot for one computer;
+- `OriginalNetworkState.json` — per-adapter original-state database for this computer;
 - `Theme.json` — user theme;
 - `Logs\BESKAR_YYYY-MM.log` — operation log;
 - `StartupError.log` — created after a critical startup error.
@@ -512,13 +553,13 @@ NetworkProfiles_резерв.json
 
 ---
 
-## Clean distribution v2.5.4
+## Clean distribution v2.5.5
 
 The clean distribution contains only program files, documentation, and licensing
 information. User profiles and machine-specific files are intentionally excluded.
 
 ```text
-Network-Service-Manager_v2.5.4
+Network-Service-Manager_v2.5.5
 ├── NetworkManager.ps1
 ├── Start.bat
 ├── README.md
