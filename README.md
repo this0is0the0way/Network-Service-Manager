@@ -10,8 +10,9 @@ PowerShell utility for fast network profile switching, VLAN configuration and fi
 
 ---
 
-**Current version:** v2.5.5
+**Current version:** v2.5.6
 
 **License:** MIT
 
 Copyright (c) 2026 Zimin D.A., tg:@bes_car
+

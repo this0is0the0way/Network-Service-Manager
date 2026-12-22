@@ -4,7 +4,7 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
 $AppName = 'BESKAR Network Manager'
-$AppVersion = '2.5.5'
+$AppVersion = '2.5.6'
 
 $ProfilesDirectory = Join-Path $PSScriptRoot 'Profiles'
 $script:CurrentObjectName = $null
@@ -1753,6 +1753,8 @@ function Test-ProfilePreflight {
             throw "В профиле '$profileName' массив Addresses пуст."
         }
 
+        $addressKeys = @{}
+
         for ($index = 0; $index -lt $addresses.Count; $index++) {
             $address = $addresses[$index]
             $number = $index + 1
@@ -1772,6 +1774,12 @@ function Test-ProfilePreflight {
             if (-not (Test-SubnetMaskText -Value ([string]$address.Mask))) {
                 throw "Некорректная Mask в Addresses[$number] профиля '$profileName': $($address.Mask)"
             }
+
+            $addressKey = ('{0}|{1}' -f [string]$address.IP, [string]$address.Mask)
+            if ($addressKeys.ContainsKey($addressKey)) {
+                throw "В профиле '$profileName' Addresses[$number] дублирует предыдущий IPv4-адрес и маску."
+            }
+            $addressKeys[$addressKey] = $true
         }
     }
 
@@ -1784,6 +1792,8 @@ function Test-ProfilePreflight {
         if ($routes.Count -eq 0) {
             throw "В профиле '$profileName' массив Routes пуст."
         }
+
+        $routeKeys = @{}
 
         for ($index = 0; $index -lt $routes.Count; $index++) {
             $route = $routes[$index]
@@ -1808,6 +1818,15 @@ function Test-ProfilePreflight {
             if (-not (Test-IPv4AddressText -Value ([string]$route.Gateway))) {
                 throw "Некорректный Gateway в Routes[$number] профиля '$profileName': $($route.Gateway)"
             }
+
+            $routeKey = ('{0}|{1}|{2}' -f `
+                [string]$route.Destination,
+                [string]$route.Mask,
+                [string]$route.Gateway)
+            if ($routeKeys.ContainsKey($routeKey)) {
+                throw "В профиле '$profileName' Routes[$number] дублирует предыдущий маршрут."
+            }
+            $routeKeys[$routeKey] = $true
         }
 
         if (
@@ -3523,7 +3542,7 @@ function Edit-NetworkProfileInteractive {
             '7' { $edited.DeviceName = (Read-Host 'DeviceName (Enter = очистить)').Trim() }
             '8' {
                 $value = (Read-Host 'PingTarget (Enter = очистить)').Trim()
-                if (-not [string]::IsNullOrWhiteSpace($value) -and -not (Test-IPv4AddressText -Value $value)) {
+                if (-not [string]::IsNullOrWhiteSpace($value) -and -not (Test-PingTargetText -Value $value)) {
                     Write-Color -Text 'Некорректный PingTarget.' -Color $ThemeError
                     Start-Sleep -Milliseconds 800
                 }
@@ -4005,7 +4024,7 @@ function Add-NetworkProfileInteractive {
 
     if (
         -not [string]::IsNullOrWhiteSpace($pingTarget) -and
-        -not (Test-IPv4AddressText -Value $pingTarget)
+        -not (Test-PingTargetText -Value $pingTarget)
     ) {
         Write-Color -Text 'PingTarget некорректен — поле не будет сохранено.' -Color $ThemeWarning
         $pingTarget = ''
@@ -4517,3 +4536,4 @@ $($_ | Out-String)
     Read-Host 'Нажмите Enter для выхода'
     exit 1
 }
+

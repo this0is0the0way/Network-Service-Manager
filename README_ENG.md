@@ -1,4 +1,4 @@
-# Network Service Manager v2.5.5
+# Network Service Manager v2.5.6
 
 ## Project and interface names
 
@@ -135,6 +135,7 @@ checking is **disabled by default on every program start** (`$EnablePing =
 $false`). Use `pingtarget` to enable it when needed; the setting lasts only for
 the current run. The command is listed in `help`, but not in the main menu's
 quick command line because it is not used continuously.
+Profiles may use either an IPv4 address or a host name such as `plc-01.local`.
 
 ### Automatic PingTarget check
 
@@ -585,4 +586,5 @@ Copyright (c) 2026 Zimin D.A., tg:@bes_car
 ```
 
 See `LICENSE` for the full license text.
+
 

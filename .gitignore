@@ -4,6 +4,8 @@ Profiles/
 # Machine-specific state/cache
 AdapterProfiles.json
 OriginalNetworkState.json
+OriginalNetworkState.pre-*.json
+OriginalNetworkState.*.json
 Theme.json
 
 # Logs
@@ -27,3 +29,8 @@ Network_Service_Manager_*.zip
 *.log
 Thumbs.db
 .DS_Store
+TECHNICAL_REVIEW_*.md
+tests/.atomic-tests-*/
+tests/TestReport-*.txt
+tests/AdapterSmokeArtifacts/
+tests/AdapterSmokeTest-*.txt
